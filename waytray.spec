@@ -1,6 +1,6 @@
 Name:           waytray
 Version:        1.0.6
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Accessible system tray and status modules for Wayland (daemon + GTK4 client)
 
 License:        MIT
@@ -71,6 +71,15 @@ install -p -m 0755 target/release/waytray %{buildroot}%{_bindir}/waytray
 %{_bindir}/waytray
 
 %changelog
+* Fri Dec 18 2026 Alek Don Balaberda <alek@boo15mario.com> - 1.0.6-2
+- Fix Hermes review findings: validate untrusted SNI pixmap
+  dimensions/buffer length in the daemon (max 1024x1024, exact
+  width*height*4) and use checked arithmetic in the client; unregister
+  watcher items/hosts when their D-Bus owner vanishes so the same
+  service can re-register; drain watch-mode script stderr into bounded
+  logging so scripts cannot block on a full pipe; preserve the full
+  menu model in nested submenus instead of dropping descendants.
+
 * Fri Dec 18 2026 Alek Don Balaberda <alek@boo15mario.com> - 1.0.6-1
 - Initial package of waytray 1.0.6 (Boo15mario fork) for the Access
   OS COPR: waytray-daemon and the GTK4 waytray client. Crates.io

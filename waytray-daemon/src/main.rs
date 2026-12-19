@@ -57,6 +57,17 @@ async fn main() -> anyhow::Result<()> {
     // Start our watcher if no external one exists (on tray connection)
     let _owns_watcher = watcher::start_watcher(&tray_connection, watcher_state.clone()).await?;
 
+    // Keep watcher state in sync with D-Bus name ownership: when an
+    // item's (or host's) owner vanishes, drop its registrations and
+    // emit the unregistration signals, so the same service can later
+    // re-register as new. (The host-cache half of disappearance
+    // handling is set up by the tray module via host::watch_name_changes.)
+    if let Err(e) =
+        watcher::watch_name_owner_changes(tray_connection.clone(), watcher_state.clone()).await
+    {
+        tracing::warn!("Failed to set up watcher name-owner tracking: {}", e);
+    }
+
     // Create notification service
     let notification_service = NotificationService::new(
         config.notifications.enabled,

@@ -208,6 +208,75 @@ pub async fn start_watcher(
     Ok(true)
 }
 
+/// Does a registered service string belong to the given D-Bus name
+/// owner? Registrations are stored either as the bus name itself
+/// ("org.kde.StatusNotifierItem-1234-1", ":1.75") or as the bus name
+/// plus an object path (":1.75:/StatusNotifierItem",
+/// ":1.75/StatusNotifierItem", "org.kde...-1:/StatusNotifierItem").
+pub fn service_owned_by(service: &str, owner: &str) -> bool {
+    if service == owner {
+        return true;
+    }
+    match service.strip_prefix(owner) {
+        Some(rest) => rest.starts_with('/') || rest.starts_with(':'),
+        None => false,
+    }
+}
+
+/// Remove every registration belonging to `owner` from watcher state.
+/// Returns the removed service strings. Pure state cleanup (no D-Bus
+/// signals) so it can be unit-tested and reused.
+pub async fn remove_items_for_owner(state: &WatcherState, owner: &str) -> Vec<String> {
+    let mut items = state.registered_items.write().await;
+    let removed: Vec<String> = items
+        .iter()
+        .filter(|s| service_owned_by(s, owner))
+        .cloned()
+        .collect();
+    for service in &removed {
+        items.remove(service);
+    }
+    removed
+}
+
+/// Remove a vanished host from watcher state and refresh the
+/// host-registered flag. Returns true if a host was removed.
+pub async fn remove_host(state: &WatcherState, owner: &str) -> bool {
+    let removed = {
+        let mut hosts = state.registered_hosts.write().await;
+        hosts.remove(owner)
+    };
+    if removed {
+        let hosts = state.registered_hosts.read().await;
+        let mut flag = state.host_registered.write().await;
+        *flag = !hosts.is_empty();
+    }
+    removed
+}
+
+async fn emit_item_unregistered(connection: &Connection, service: &str) -> anyhow::Result<()> {
+    let interface_ref = connection
+        .object_server()
+        .interface::<_, StatusNotifierWatcher>(WATCHER_OBJECT_PATH)
+        .await?;
+    StatusNotifierWatcher::status_notifier_item_unregistered(
+        interface_ref.signal_emitter(),
+        service,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn emit_host_unregistered(connection: &Connection) -> anyhow::Result<()> {
+    let interface_ref = connection
+        .object_server()
+        .interface::<_, StatusNotifierWatcher>(WATCHER_OBJECT_PATH)
+        .await?;
+    StatusNotifierWatcher::status_notifier_host_unregistered(interface_ref.signal_emitter())
+        .await?;
+    Ok(())
+}
+
 /// Handle item unregistration (called when D-Bus name vanishes)
 pub async fn handle_item_unregistered(
     state: &WatcherState,
@@ -221,19 +290,134 @@ pub async fn handle_item_unregistered(
 
     if removed {
         tracing::info!("StatusNotifierItem unregistered: {}", service);
-
-        // Emit signal
-        let interface_ref = connection
-            .object_server()
-            .interface::<_, StatusNotifierWatcher>(WATCHER_OBJECT_PATH)
-            .await?;
-
-        StatusNotifierWatcher::status_notifier_item_unregistered(
-            interface_ref.signal_emitter(),
-            service,
-        )
-        .await?;
+        emit_item_unregistered(connection, service).await?;
     }
 
     Ok(())
+}
+
+/// Unregister everything owned by a vanished D-Bus name: remove the
+/// matching item registrations (and a matching host, if any) from
+/// watcher state and emit StatusNotifierItemUnregistered for each
+/// removed item (plus StatusNotifierHostUnregistered for a host).
+/// Signal emission failures (e.g. an external watcher owns the name,
+/// so we serve no watcher interface) are logged, not fatal: the state
+/// cleanup — which is what lets the same service re-register later —
+/// has already happened.
+pub async fn unregister_owner(
+    state: &WatcherState,
+    connection: &Connection,
+    owner: &str,
+) -> Vec<String> {
+    let removed = remove_items_for_owner(state, owner).await;
+    for service in &removed {
+        tracing::info!("StatusNotifierItem unregistered (owner vanished): {}", service);
+        if let Err(e) = emit_item_unregistered(connection, service).await {
+            tracing::debug!("Could not emit unregistration for {}: {}", service, e);
+        }
+    }
+
+    if remove_host(state, owner).await {
+        tracing::info!("StatusNotifierHost unregistered (owner vanished): {}", owner);
+        if let Err(e) = emit_host_unregistered(connection).await {
+            tracing::debug!("Could not emit host unregistration for {}: {}", owner, e);
+        }
+    }
+
+    removed
+}
+
+/// Watch D-Bus name-owner changes and unregister everything belonging
+/// to a name that loses its owner. This is the watcher-state half of
+/// disappearance handling; the host cache half lives in
+/// `crate::host::watch_name_changes`. Spawns its own task.
+pub async fn watch_name_owner_changes(
+    connection: Connection,
+    state: Arc<WatcherState>,
+) -> anyhow::Result<()> {
+    use futures::StreamExt;
+
+    let dbus = DBusProxy::new(&connection).await?;
+    let mut name_owner_changed = dbus.receive_name_owner_changed().await?;
+
+    tokio::spawn(async move {
+        while let Some(signal) = name_owner_changed.next().await {
+            if let Ok(args) = signal.args() {
+                let vanished = args.new_owner.is_none()
+                    || args
+                        .new_owner
+                        .as_ref()
+                        .map(|s| s.is_empty())
+                        .unwrap_or(true);
+                if vanished {
+                    let name = args.name.to_string();
+                    let removed = unregister_owner(&state, &connection, &name).await;
+                    if !removed.is_empty() {
+                        tracing::info!(
+                            "D-Bus name vanished: {}, unregistered {} watcher item(s)",
+                            name,
+                            removed.len()
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_by_exact_and_path_forms() {
+        assert!(service_owned_by(":1.75", ":1.75"));
+        assert!(service_owned_by(":1.75:/StatusNotifierItem", ":1.75"));
+        assert!(service_owned_by(":1.75/StatusNotifierItem", ":1.75"));
+        assert!(service_owned_by(
+            "org.kde.StatusNotifierItem-1234-1",
+            "org.kde.StatusNotifierItem-1234-1"
+        ));
+        assert!(service_owned_by(
+            "org.kde.StatusNotifierItem-1234-1:/StatusNotifierItem",
+            "org.kde.StatusNotifierItem-1234-1"
+        ));
+    }
+
+    #[test]
+    fn owned_by_rejects_prefix_lookalikes() {
+        // ":1.7" must not claim ":1.75"'s items and vice versa.
+        assert!(!service_owned_by(":1.75/StatusNotifierItem", ":1.7"));
+        assert!(!service_owned_by(":1.7/StatusNotifierItem", ":1.75"));
+        assert!(!service_owned_by(
+            "org.kde.StatusNotifierItem-1234-12",
+            "org.kde.StatusNotifierItem-1234-1"
+        ));
+        assert!(!service_owned_by("org.other.Item", ":1.75"));
+    }
+
+    #[tokio::test]
+    async fn remove_items_for_owner_allows_reregistration() {
+        let state = WatcherState::new();
+        {
+            let mut items = state.registered_items.write().await;
+            items.insert(":1.75:/StatusNotifierItem".to_string());
+            items.insert("org.kde.StatusNotifierItem-9-1".to_string());
+            items.insert(":1.99/StatusNotifierItem".to_string());
+        }
+
+        let removed = remove_items_for_owner(&state, ":1.75").await;
+        assert_eq!(removed, vec![":1.75:/StatusNotifierItem".to_string()]);
+
+        let items = state.registered_items.read().await;
+        assert_eq!(items.len(), 2);
+        assert!(!items.contains(":1.75:/StatusNotifierItem"));
+        drop(items);
+
+        // The same service can register again as new after cleanup.
+        let mut items = state.registered_items.write().await;
+        assert!(items.insert(":1.75:/StatusNotifierItem".to_string()));
+    }
 }

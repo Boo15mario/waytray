@@ -638,19 +638,57 @@ async fn fetch_item_properties(
     })
 }
 
+/// Conservative upper bounds for an untrusted SNI icon pixmap.
+///
+/// StatusNotifierItem dimensions and pixel buffers come from arbitrary
+/// session applications, so they are never trusted: a single dimension
+/// may be at most 1024 px and a whole ARGB32 pixmap at most
+/// 1024 * 1024 * 4 = 4 MiB. Real tray icons are far smaller than this;
+/// anything larger (or inconsistent with its own dimensions) is rejected.
+pub const MAX_PIXMAP_DIMENSION: i32 = 1024;
+/// Maximum accepted pixmap buffer size in bytes (see above).
+pub const MAX_PIXMAP_BYTES: usize = 1024 * 1024 * 4;
+
+/// Validate an untrusted SNI pixmap: dimensions must be positive and
+/// within the conservative limits, and the buffer length must be
+/// exactly `width * height * 4` (ARGB32), computed with checked
+/// arithmetic. Returns `(width, height, byte_len)` on success.
+pub fn validate_pixmap(
+    width: i32,
+    height: i32,
+    data: &[u8],
+) -> Option<(u32, u32, usize)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    if width > MAX_PIXMAP_DIMENSION || height > MAX_PIXMAP_DIMENSION {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if expected > MAX_PIXMAP_BYTES || data.len() != expected {
+        return None;
+    }
+    Some((width as u32, height as u32, expected))
+}
+
 /// Fetch icon pixmap from an item
 async fn fetch_icon_pixmap(proxy: &StatusNotifierItemProxy<'_>) -> (Option<Vec<u8>>, u32, u32) {
     match proxy.icon_pixmap().await {
         Ok(pixmaps) if !pixmaps.is_empty() => {
-            // Keep only sane positive dimensions and pick the largest by area.
-            // Use i64 arithmetic to avoid overflow in debug builds.
+            // Keep only pixmaps that validate against their own
+            // dimensions (see validate_pixmap) and pick the largest
+            // by area. Malformed/oversized entries are dropped.
             let largest = pixmaps
                 .into_iter()
-                .filter(|(w, h, _)| *w > 0 && *h > 0)
-                .max_by_key(|(w, h, _)| (*w as i64).saturating_mul(*h as i64));
+                .filter_map(|(w, h, data)| {
+                    validate_pixmap(w, h, &data).map(|(w, h, _)| (w, h, data))
+                })
+                .max_by_key(|(w, h, _)| (*w as u64).saturating_mul(*h as u64));
 
             if let Some((width, height, data)) = largest {
-                (Some(data), width as u32, height as u32)
+                (Some(data), width, height)
             } else {
                 (None, 0, 0)
             }
@@ -765,6 +803,43 @@ mod tests {
             parse_service_string("org.kde.StatusNotifierItem-1234-1:/StatusNotifierItem");
         assert_eq!(bus, "org.kde.StatusNotifierItem-1234-1");
         assert_eq!(path, "/StatusNotifierItem");
+    }
+
+    #[test]
+    fn test_validate_pixmap_accepts_consistent_buffer() {
+        let data = vec![0u8; 16 * 16 * 4];
+        assert_eq!(validate_pixmap(16, 16, &data), Some((16, 16, 16 * 16 * 4)));
+    }
+
+    #[test]
+    fn test_validate_pixmap_rejects_inconsistent_buffer() {
+        // Buffer shorter or longer than width*height*4 is rejected.
+        assert_eq!(validate_pixmap(16, 16, &[0u8; 100]), None);
+        assert_eq!(validate_pixmap(16, 16, &vec![0u8; 16 * 16 * 4 + 4]), None);
+        assert_eq!(validate_pixmap(16, 16, &[]), None);
+    }
+
+    #[test]
+    fn test_validate_pixmap_rejects_nonpositive_and_oversized() {
+        assert_eq!(validate_pixmap(0, 16, &[]), None);
+        assert_eq!(validate_pixmap(16, -1, &[]), None);
+        // One pixel over the per-dimension cap.
+        let big = MAX_PIXMAP_DIMENSION + 1;
+        assert_eq!(validate_pixmap(big, 1, &vec![0u8; big as usize * 4]), None);
+        // The Hermes example: 65536 x 16384 overflows u32 width*height*4
+        // to zero; here it is rejected on dimensions alone, with a tiny
+        // buffer, without any overflowing arithmetic.
+        assert_eq!(validate_pixmap(65536, 16384, &[0u8; 4]), None);
+        assert_eq!(validate_pixmap(i32::MAX, i32::MAX, &[0u8; 4]), None);
+    }
+
+    #[test]
+    fn test_validate_pixmap_accepts_max_size() {
+        let data = vec![0u8; MAX_PIXMAP_BYTES];
+        assert_eq!(
+            validate_pixmap(1024, 1024, &data),
+            Some((1024, 1024, MAX_PIXMAP_BYTES))
+        );
     }
 
     #[test]

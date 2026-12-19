@@ -214,19 +214,25 @@ impl ModuleItemWidget {
         width: u32,
         height: u32,
     ) -> Option<gdk::Texture> {
+        // SNI pixmaps are untrusted input. Validate with checked usize
+        // arithmetic and reject any buffer inconsistent with
+        // width*height*4 (or over the conservative limits, mirroring
+        // the daemon) BEFORE any size is computed for GDK.
+        let expected_size = match checked_pixmap_len(width, height) {
+            Some(n) if data.len() == n => n,
+            _ => {
+                tracing::warn!(
+                    "Rejecting inconsistent pixmap: {} bytes for {}x{}",
+                    data.len(),
+                    width,
+                    height
+                );
+                return None;
+            }
+        };
+
         // SNI pixmaps are in ARGB32 format (network byte order, i.e., big-endian)
         // We need to convert to RGBA for GDK
-        let expected_size = (width * height * 4) as usize;
-        if data.len() < expected_size {
-            tracing::warn!(
-                "Pixmap data too small: {} < {} ({}x{})",
-                data.len(),
-                expected_size,
-                width,
-                height
-            );
-            return None;
-        }
 
         // Convert ARGB (big-endian) to RGBA
         let mut rgba_data = Vec::with_capacity(expected_size);
@@ -242,12 +248,15 @@ impl ModuleItemWidget {
         }
 
         let bytes = glib::Bytes::from(&rgba_data);
+        // Stride via checked arithmetic as well (width <= 1024 here, so
+        // this cannot fail, but never pass an unchecked product to GDK).
+        let stride = (width as usize).checked_mul(4)?;
         let texture = gdk::MemoryTexture::new(
             width as i32,
             height as i32,
             gdk::MemoryFormat::R8g8b8a8,
             &bytes,
-            (width * 4) as usize,
+            stride,
         );
 
         Some(texture.upcast())
@@ -401,5 +410,55 @@ impl ModuleItemWidget {
 impl Default for ModuleItemWidget {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Conservative per-dimension cap for untrusted SNI pixmaps (mirrors
+/// the daemon's validation in waytray-daemon/src/host.rs).
+pub const MAX_PIXMAP_DIMENSION: u32 = 1024;
+/// Maximum accepted pixmap buffer size in bytes (1024 * 1024 * 4).
+pub const MAX_PIXMAP_BYTES: usize = 1024 * 1024 * 4;
+
+/// Expected ARGB32 byte length for a pixmap, via checked usize
+/// arithmetic. Returns None for zero/oversized dimensions or on
+/// overflow (e.g. 65536 x 16384, whose u32 width*height*4 wraps to 0).
+pub fn checked_pixmap_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if width > MAX_PIXMAP_DIMENSION || height > MAX_PIXMAP_DIMENSION {
+        return None;
+    }
+    let len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if len > MAX_PIXMAP_BYTES {
+        return None;
+    }
+    Some(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_len_normal() {
+        assert_eq!(checked_pixmap_len(16, 16), Some(16 * 16 * 4));
+        assert_eq!(checked_pixmap_len(1024, 1024), Some(MAX_PIXMAP_BYTES));
+    }
+
+    #[test]
+    fn checked_len_rejects_overflow_example() {
+        // 65536 * 16384 * 4 overflows u32 to zero; must be rejected.
+        assert_eq!(checked_pixmap_len(65536, 16384), None);
+        assert_eq!(checked_pixmap_len(u32::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn checked_len_rejects_zero_and_oversized() {
+        assert_eq!(checked_pixmap_len(0, 16), None);
+        assert_eq!(checked_pixmap_len(16, 0), None);
+        assert_eq!(checked_pixmap_len(1025, 1), None);
     }
 }

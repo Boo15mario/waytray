@@ -115,6 +115,14 @@ impl MenuPopover {
 
     /// Populate the menu with items (flat list with parent_id relationships)
     pub fn set_menu_items(&self, items: &[MenuItemDto]) {
+        self.set_menu_items_with_root(items, 0);
+    }
+
+    /// Populate the menu showing the children of `root_id` as the
+    /// top level. The FULL item list is always passed along unchanged,
+    /// so descendants below the immediate children keep their original
+    /// parent_id relationships and nested submenus remain navigable.
+    pub fn set_menu_items_with_root(&self, items: &[MenuItemDto], root_id: i32) {
         let imp = self.imp();
 
         // Clear existing children
@@ -122,9 +130,8 @@ impl MenuPopover {
             imp.content_box.remove(&child);
         }
 
-        // Only show top-level items (parent_id == 0)
-        // Submenus could be expanded inline or as nested popovers
-        let top_level: Vec<_> = items.iter().filter(|i| i.parent_id == 0).collect();
+        // Only show the items whose parent is the current root.
+        let top_level: Vec<_> = items.iter().filter(|i| i.parent_id == root_id).collect();
 
         if top_level.is_empty() {
             let label = gtk4::Label::new(Some("No menu items"));
@@ -234,19 +241,16 @@ impl MenuPopover {
         let has_submenu = item.has_submenu;
         let popover = self.clone();
 
-        // Get submenu items for this item
-        let submenu_items: Vec<MenuItemDto> = if has_submenu {
-            all_items
-                .iter()
-                .filter(|i| i.parent_id == menu_item_id)
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Does this item have any children in the full model?
+        let has_children = has_submenu
+            && all_items.iter().any(|i| i.parent_id == menu_item_id);
+        // Preserve the complete menu model for the submenu popover:
+        // every descendant keeps its original parent_id, and only the
+        // submenu's current root changes (to this item's ID).
+        let full_items: Vec<MenuItemDto> = all_items.to_vec();
 
         button.connect_clicked(move |btn| {
-            if has_submenu && !submenu_items.is_empty() {
+            if has_children {
                 // Show submenu as a nested popover
                 let submenu_popover = MenuPopover::new();
                 submenu_popover.set_parent(btn);
@@ -261,11 +265,10 @@ impl MenuPopover {
                 );
                 submenu_popover.set_item_id(&popover.imp().item_id.borrow());
 
-                // Build flat list for submenu (items where parent_id matches)
-                let mut submenu_flat = submenu_items.clone();
-                // Include nested items too
-                submenu_flat.iter_mut().for_each(|i| i.parent_id = 0);
-                submenu_popover.set_menu_items(&submenu_flat);
+                // Full model in, current root = this item. Descendant
+                // parent IDs are NOT rewritten, so grandchildren and
+                // deeper levels survive.
+                submenu_popover.set_menu_items_with_root(&full_items, menu_item_id);
 
                 // Forward activation signal
                 let parent_popover = popover.clone();

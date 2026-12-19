@@ -242,6 +242,40 @@ impl ScriptsModule {
             }
         };
 
+        // Drain stderr concurrently into bounded logging. Choice:
+        // draining (not inherit/null) so script diagnostics stay
+        // visible, bounded by truncating each logged line — the drain
+        // task itself stores nothing, so memory stays flat. Without
+        // this, a chatty watch script fills its stderr pipe and blocks
+        // forever, silently stopping tray updates.
+        if let Some(stderr) = child.stderr.take() {
+            let script_id_err = script_id.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                loop {
+                    match lines.next_line().await {
+                        Ok(Some(line)) => {
+                            let truncated: String = line.chars().take(1024).collect();
+                            tracing::debug!(
+                                "Watch script {} stderr: {}",
+                                script_id_err,
+                                truncated
+                            );
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::debug!(
+                                "Watch script {} stderr drain ended: {}",
+                                script_id_err,
+                                e
+                            );
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
         // Store the child process handle
         {
             let mut scripts = self.scripts.write().await;
